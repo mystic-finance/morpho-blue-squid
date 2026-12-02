@@ -200,6 +200,74 @@ async function identifyVault(ctx: DataHandlerContext<Store>, address: string, bl
 
 // ---- Helpers ----
 
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
+const SHARE_TRANSFER_TOPIC = vaultV2Abi.events.Transfer.topic
+
+/**
+ * Addresses whose `Transfer` logs turned out not to be vault shares (ordinary
+ * tokens). Share-transfer logs can be matched by topic alone, which is every
+ * ERC20 transfer on the chain, so this keeps each token address to one store
+ * lookup. Checked after vaultTypeCache, which identifyVault fills as soon as a
+ * vault is seen — so a vault whose first mint `Transfer` landed here before its
+ * `Deposit` created it is still recognised from then on.
+ */
+const nonVaultTransferEmitters = new Set<string>()
+
+/** A vault's type if it's already known — never probes, unlike identifyVault. */
+async function knownVaultType(ctx: DataHandlerContext<Store>, addr: string): Promise<VaultType> {
+    const cached = vaultTypeCache.get(addr)
+    if (cached !== undefined) return cached
+    if (nonVaultTransferEmitters.has(addr)) return VaultType.Unknown
+    if (await ctx.store.get(VaultV2, addr)) {
+        vaultTypeCache.set(addr, VaultType.VaultV2)
+        return VaultType.VaultV2
+    }
+    if (await ctx.store.get(MetaMorphoEntity, addr)) {
+        vaultTypeCache.set(addr, VaultType.MetaMorpho)
+        return VaultType.MetaMorpho
+    }
+    nonVaultTransferEmitters.add(addr)
+    return VaultType.Unknown
+}
+
+/**
+ * Move shares between two holders' positions on a vault share `Transfer`.
+ *
+ * Mints and burns (from/to the zero address) are left to the Deposit/Withdraw
+ * handlers, which already count them — handling them here would double count.
+ * Fee-share mints therefore still create no position, as before.
+ */
+async function handleShareTransfer(ctx: DataHandlerContext<Store>, log: any): Promise<void> {
+    const addr = log.address.toLowerCase()
+    const type = await knownVaultType(ctx, addr)
+    if (type !== VaultType.VaultV2 && type !== VaultType.MetaMorpho) return
+
+    const e = vaultV2Abi.events.Transfer.decode(log)
+    const from = e.from.toLowerCase()
+    const to = e.to.toLowerCase()
+    if (from === ZERO_ADDRESS || to === ZERO_ADDRESS || from === to || e.value === 0n) return
+
+    const isV2 = type === VaultType.VaultV2
+    const vault: any = isV2 ? await ctx.store.get(VaultV2, addr) : await ctx.store.get(MetaMorphoEntity, addr)
+    if (!vault) return
+    const PositionEntity: any = isV2 ? VaultV2Position : MetaMorphoPosition
+
+    for (const [holder, delta] of [[from, -e.value], [to, e.value]] as [string, bigint][]) {
+        const id = `${addr}-${holder}`
+        let pos = await ctx.store.get(PositionEntity, id) as any
+        if (!pos) {
+            // A sender with no position got its shares some way we don't
+            // track (e.g. a fee mint): there is nothing to debit.
+            if (delta < 0n) continue
+            const account = await getOrCreateAccount(ctx, holder)
+            pos = new PositionEntity({ id, vault, account, shares: 0n, assets: 0n })
+        }
+        pos.shares = floor0(pos.shares + delta)
+        pos.assets = shareholderAssets(pos.shares, vault)
+        await ctx.store.upsert(pos)
+    }
+}
+
 function positionId(account: string, market: string, side: PositionSide) {
     return `${account}-${market}-${side}`
 }
@@ -2005,6 +2073,17 @@ if (process.env.NETWORK === 'CANTON') {
                 // ══════════════════════════════════════════
 
                 if (addr === MORPHO_BLUE) continue;
+
+                // Share transfers first: the topic is every ERC20's, so it must
+                // not reach identifyVault, which would RPC-probe each token.
+                if (topic === SHARE_TRANSFER_TOPIC) {
+                    try {
+                        await handleShareTransfer(ctx, log)
+                    } catch (err: any) {
+                        ctx.log.error({ err, tx: log.transaction?.hash, addr }, `Error processing vault share Transfer`)
+                    }
+                    continue
+                }
 
                 const vaultType = await identifyVault(ctx, addr, block.header);
 

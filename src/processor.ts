@@ -150,6 +150,12 @@ const LOG_FILTERS = {
         vaultV2Abi.events.Allocate.topic,
         vaultV2Abi.events.Deallocate.topic,
     ],
+    // ERC20 Transfer — identical topic for MetaMorpho, VaultV2 and every token,
+    // so unless VAULT_ADDRESSES is set this matches every token transfer; the
+    // mapping drops non-vault ones with one store lookup per address.
+    shareTransfer: [
+        vaultV2Abi.events.Transfer.topic,
+    ],
     publicAllocator: [
         publicAllocatorAbi.events.SetFlowCaps.topic,
         publicAllocatorAbi.events.PublicWithdrawal.topic,
@@ -191,6 +197,12 @@ function buildDataSource() {
 
     builder.addLog({
         where: { ...vaultAddress, topic0: LOG_FILTERS.vaultV2 },
+        include: { transaction: true },
+    })
+
+    // Share transfers between holders: Deposit/Withdraw alone never see them.
+    builder.addLog({
+        where: { ...vaultAddress, topic0: LOG_FILTERS.shareTransfer },
         include: { transaction: true },
     })
 
@@ -244,6 +256,7 @@ function buildRpcProcessor() {
     p.addLog({ address: [MORPHO_BLUE], topic0: LOG_FILTERS.morphoBlue, transaction: true })
     p.addLog({ ...vaultAddress, topic0: LOG_FILTERS.metaMorpho, transaction: true })
     p.addLog({ ...vaultAddress, topic0: LOG_FILTERS.vaultV2, transaction: true })
+    p.addLog({ ...vaultAddress, topic0: LOG_FILTERS.shareTransfer, transaction: true })
     if (PUBLIC_ALLOCATOR) {
         p.addLog({ address: [PUBLIC_ALLOCATOR], topic0: LOG_FILTERS.publicAllocator, transaction: true })
     }
